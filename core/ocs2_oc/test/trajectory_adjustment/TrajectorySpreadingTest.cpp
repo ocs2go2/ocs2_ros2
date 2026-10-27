@@ -324,6 +324,32 @@ TEST_F(TrajectorySpreadingTest, no_matching_modes) {
   EXPECT_FALSE(status.willPerformTrajectorySpreading);
 }
 
+TEST_F(TrajectorySpreadingTest, spreading_source_can_be_in_truncated_tail) {
+  const ocs2::scalar_array_t eventTimes{-0.2, 0.25, 0.55, 0.85, 1.2};
+  const ocs2::size_array_t oldModeSequence{0, 1, 0, 1, 0, 1};
+  const ocs2::size_array_t newModeSequence{1, 0, 1, 0, 1, 0};
+  const ocs2::scalar_array_t timeTrajectory{0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0};
+
+  ocs2::TrajectorySpreading spreading;
+  const auto status = spreading.set({eventTimes, oldModeSequence}, {eventTimes, newModeSequence}, timeTrajectory);
+
+  // The final spreading source is index 9 while the trajectory is truncated
+  // from index 9. It must therefore be copied before the tail is erased.
+  ocs2::vector_array_t trajectory;
+  for (int value = 0; value <= 10; ++value) {
+    trajectory.emplace_back(ocs2::vector_t::Constant(1, value));
+  }
+  spreading.adjustTrajectory(trajectory);
+
+  EXPECT_TRUE(status.willTruncate);
+  EXPECT_TRUE(status.willPerformTrajectorySpreading);
+  const std::vector<int> expected{3, 3, 3, 6, 6, 6, 9, 9, 9};
+  ASSERT_EQ(trajectory.size(), expected.size());
+  for (size_t i = 0; i < expected.size(); ++i) {
+    EXPECT_EQ(trajectory[i](0), expected[i]);
+  }
+}
+
 TEST_F(TrajectorySpreadingTest, partially_matching_modes) {
   const ocs2::scalar_array_t eventTimes{0.6, 1.7, 2.3};
   const ocs2::size_array_t modeSequence{0, 1, 2, 3};
@@ -336,6 +362,43 @@ TEST_F(TrajectorySpreadingTest, partially_matching_modes) {
 
   EXPECT_TRUE(status.willTruncate);
   EXPECT_TRUE(status.willPerformTrajectorySpreading);
+}
+
+TEST_F(TrajectorySpreadingTest, forward_spread_stops_before_truncated_grid_sample) {
+  // Contact rescheduling removes a short all-stance mode and delays touchdown.
+  // The mismatch at exactly 1.5 used to erase index 5 then write to it because
+  // the spreading end was upper_bound(1.5) rather than the retained length.
+  const ocs2::ModeSchedule oldSchedule({1.3, 1.4, 1.7}, {9, 15, 6, 9});
+  const ocs2::ModeSchedule newSchedule({1.5, 1.7}, {9, 6, 9});
+  ocs2::scalar_array_t times{1.2, 1.3, 1.300001, 1.4, 1.400001, 1.5, 1.52, 1.7, 1.700001, 1.8};
+  ocs2::vector_array_t trajectory;
+  for (size_t i = 0; i < times.size(); ++i) trajectory.emplace_back(ocs2::vector_t::Constant(24, i));
+  ocs2::TrajectorySpreading spreading;
+  const auto status = spreading.set(oldSchedule, newSchedule, times);
+  EXPECT_TRUE(status.willTruncate);
+  EXPECT_TRUE(status.willPerformTrajectorySpreading);
+  spreading.adjustTrajectory(trajectory);
+  spreading.adjustTimeTrajectory(times);
+  ASSERT_EQ(trajectory.size(), 5);
+  ASSERT_EQ(times.size(), 5);
+  for (size_t i = 0; i < trajectory.size(); ++i)
+    EXPECT_TRUE(trajectory[i].isConstant(i == 0 ? 0.0 : 1.0));
+  EXPECT_TRUE(spreading.getPostEventIndices().empty());
+}
+
+TEST_F(TrajectorySpreadingTest, matching_mode_beyond_warm_start_horizon_is_not_reused) {
+  const ocs2::ModeSchedule oldSchedule({0.3, 2.0, 3.0}, {0, 1, 2, 3});
+  const ocs2::ModeSchedule newSchedule({}, {3});
+  ocs2::scalar_array_t times{0.0, 0.3, 0.300001, 0.5, 1.0};
+  ocs2::vector_array_t trajectory(times.size(), ocs2::vector_t::Ones(24));
+  ocs2::TrajectorySpreading spreading;
+  const auto status = spreading.set(oldSchedule, newSchedule, times);
+  EXPECT_TRUE(status.willTruncate);
+  EXPECT_FALSE(status.willPerformTrajectorySpreading);
+  spreading.adjustTrajectory(trajectory);
+  spreading.adjustTimeTrajectory(times);
+  EXPECT_TRUE(trajectory.empty());
+  EXPECT_TRUE(times.empty());
 }
 
 TEST_F(TrajectorySpreadingTest, final_time_is_the_same_as_event_time_1) {

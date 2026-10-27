@@ -29,6 +29,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <gtest/gtest.h>
 
+#include <limits>
+
 #include "hpipm_colcon/HpipmInterface.h"
 
 #include <ocs2_core/test/testTools.h>
@@ -66,6 +68,46 @@ TEST(test_hpiphm_interface, solve_and_check_dynamic) {
   for (int k = 0; k < N; k++) {
     ASSERT_TRUE(xSol[k + 1].isApprox(system[k].dfdx * xSol[k] + system[k].dfdu * uSol[k] + system[k].f));
   }
+}
+
+TEST(test_hpiphm_interface, with_one_sided_constraint) {
+  constexpr int nx = 1;
+  constexpr int nu = 1;
+  constexpr int N = 1;
+
+  // x1 = u0, with an unconstrained optimum at u0 = 0.
+  std::vector<ocs2::VectorFunctionLinearApproximation> system{
+      ocs2::VectorFunctionLinearApproximation::Zero(nx, nx, nu)};
+  system[0].dfdu(0, 0) = 1.0;
+
+  std::vector<ocs2::ScalarFunctionQuadraticApproximation> cost{
+      ocs2::ScalarFunctionQuadraticApproximation::Zero(nx, nu),
+      ocs2::ScalarFunctionQuadraticApproximation::Zero(nx)};
+  cost[0].dfduu(0, 0) = 1.0;
+  cost[1].dfdxx(0, 0) = 1e-6;
+
+  // Enforce h(x1) = x1 >= 1.0 at the terminal node.
+  std::vector<ocs2::VectorFunctionLinearApproximation> constraints{
+      ocs2::VectorFunctionLinearApproximation::Zero(0, nx, nu),
+      ocs2::VectorFunctionLinearApproximation::Zero(1, nx)};
+  constraints[1].dfdx(0, 0) = 1.0;
+
+  ocs2::vector_array_t lowerBounds{
+      ocs2::vector_t::Zero(0), ocs2::vector_t::Constant(1, 1.0)};
+  ocs2::vector_array_t upperBounds{
+      ocs2::vector_t::Zero(0),
+      ocs2::vector_t::Constant(1, std::numeric_limits<ocs2::scalar_t>::infinity())};
+
+  ocs2::HpipmInterface hpipmInterface;
+  hpipmInterface.resize(ocs2::extractSizesFromProblem(system, cost, &constraints));
+
+  ocs2::vector_array_t xSol;
+  ocs2::vector_array_t uSol;
+  const auto status = hpipmInterface.solve(ocs2::vector_t::Zero(nx), system, cost, &constraints,
+                                           lowerBounds, upperBounds, xSol, uSol, true);
+  ASSERT_EQ(status, hpipm_status::SUCCESS);
+  EXPECT_GE(xSol[1](0), 1.0 - 1e-8);
+  EXPECT_NEAR(uSol[0](0), 1.0, 1e-6);
 }
 
 TEST(test_hpiphm_interface, solve_after_resize) {

@@ -87,6 +87,17 @@ class HpipmInterface {
                      vector_array_t& stateTrajectory, vector_array_t& inputTrajectory, bool verbose = false);
 
   /**
+   * Solves with general two-sided bounds on each linearized constraint function:
+   *   lowerBounds[k] <= f[k] + C[k] dx[k] + D[k] du[k] <= upperBounds[k].
+   * Use equal lower/upper bounds for equalities and +infinity for an inactive upper bound.
+   */
+  hpipm_status solve(const vector_t& x0, std::vector<VectorFunctionLinearApproximation>& dynamics,
+                     std::vector<ScalarFunctionQuadraticApproximation>& cost,
+                     std::vector<VectorFunctionLinearApproximation>* constraints,
+                     const vector_array_t& lowerBounds, const vector_array_t& upperBounds,
+                     vector_array_t& stateTrajectory, vector_array_t& inputTrajectory, bool verbose = false);
+
+  /**
    * Return the Riccati cost-to-go for the previously solved problem.
    * Extra information about the initial stage is needed to complete calculation.
    *

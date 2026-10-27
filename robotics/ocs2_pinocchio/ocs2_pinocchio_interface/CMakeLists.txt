@@ -40,6 +40,9 @@ target_include_directories(${PROJECT_NAME}
         "$<INSTALL_INTERFACE:include/${PROJECT_NAME}>")
 
 ament_target_dependencies(${PROJECT_NAME} ${dependencies})
+# Pinocchio 4 exports its compatibility include directory and Boost template
+# limits through the imported target rather than the legacy CMake variables.
+target_link_libraries(${PROJECT_NAME} pinocchio::pinocchio)
 target_compile_options(${PROJECT_NAME} PUBLIC ${OCS2_PINOCCHIO_FLAGS})
 
 #############

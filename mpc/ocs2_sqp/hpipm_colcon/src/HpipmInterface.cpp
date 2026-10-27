@@ -31,6 +31,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <ocs2_core/misc/LinearAlgebra.h>
 
+#include <cmath>
+
 extern "C" {
 #include <hpipm_d_ocp_qp.h>
 #include <hpipm_d_ocp_qp_dim.h>
@@ -145,7 +147,8 @@ class HpipmInterface::Impl {
 
   void verifySizes(const vector_t& x0, std::vector<VectorFunctionLinearApproximation>& dynamics,
                    std::vector<ScalarFunctionQuadraticApproximation>& cost,
-                   std::vector<VectorFunctionLinearApproximation>* constraints) const {
+                   std::vector<VectorFunctionLinearApproximation>* constraints,
+                   const vector_array_t* lowerBounds, const vector_array_t* upperBounds) const {
     if (dynamics.size() != ocpSize_.numStages) {
       throw std::runtime_error("[HpipmInterface] Inconsistent size of dynamics: " + std::to_string(dynamics.size()) + " with " +
                                std::to_string(ocpSize_.numStages) + " number of stages.");
@@ -159,15 +162,35 @@ class HpipmInterface::Impl {
         throw std::runtime_error("[HpipmInterface] Inconsistent size of constraints: " + std::to_string(constraints->size()) + " with " +
                                  std::to_string(ocpSize_.numStages + 1) + " nodes.");
       }
+      if ((lowerBounds == nullptr) != (upperBounds == nullptr)) {
+        throw std::runtime_error("[HpipmInterface] Both lower and upper constraint bounds must be provided together.");
+      }
+      if (lowerBounds != nullptr) {
+        if (lowerBounds->size() != constraints->size() || upperBounds->size() != constraints->size()) {
+          throw std::runtime_error("[HpipmInterface] Constraint-bound trajectory has inconsistent number of nodes.");
+        }
+        for (size_t k = 0; k < constraints->size(); ++k) {
+          const auto numConstraints = (*constraints)[k].f.size();
+          if ((*lowerBounds)[k].size() != numConstraints || (*upperBounds)[k].size() != numConstraints) {
+            throw std::runtime_error("[HpipmInterface] Constraint-bound vector has inconsistent row count at node " +
+                                     std::to_string(k) + ".");
+          }
+          if (((*lowerBounds)[k].array() > (*upperBounds)[k].array()).any()) {
+            throw std::runtime_error("[HpipmInterface] Constraint lower bound exceeds upper bound at node " +
+                                     std::to_string(k) + ".");
+          }
+        }
+      }
     }
     // TODO: expand with state-input size checks
   }
 
   hpipm_status solve(const vector_t& x0, std::vector<VectorFunctionLinearApproximation>& dynamics,
                      std::vector<ScalarFunctionQuadraticApproximation>& cost, std::vector<VectorFunctionLinearApproximation>* constraints,
-                     vector_array_t& stateTrajectory, vector_array_t& inputTrajectory, bool verbose) {
+                     vector_array_t& stateTrajectory, vector_array_t& inputTrajectory, bool verbose,
+                     const vector_array_t* lowerBounds = nullptr, const vector_array_t* upperBounds = nullptr) {
     const int N = ocpSize_.numStages;
-    verifySizes(x0, dynamics, cost, constraints);
+    verifySizes(x0, dynamics, cost, constraints, lowerBounds, upperBounds);
 
     // === Dynamics ===
     std::vector<scalar_t*> AA(N, nullptr);
@@ -227,19 +250,52 @@ class HpipmInterface::Impl {
     std::vector<scalar_t*> DD(N + 1, nullptr);
     std::vector<scalar_t*> llg(N + 1, nullptr);
     std::vector<scalar_t*> uug(N + 1, nullptr);
-    std::vector<ocs2::vector_t> boundData;  // Declare at this scope to keep the data alive while HPIPM has the pointers
+    // Keep bound storage alive while HPIPM owns raw pointers into it.
+    std::vector<ocs2::vector_t> lowerBoundData;
+    std::vector<ocs2::vector_t> upperBoundData;
+    std::vector<ocs2::vector_t> lowerBoundMask;
+    std::vector<ocs2::vector_t> upperBoundMask;
 
     if (constraints != nullptr) {
       auto& constr = *constraints;
-      boundData.resize(N + 1);
+      lowerBoundData.resize(N + 1);
+      upperBoundData.resize(N + 1);
+      lowerBoundMask.resize(N + 1);
+      upperBoundMask.resize(N + 1);
+
+      auto setFunctionBounds = [&](int k) {
+        const int rows = constr[k].f.size();
+        if (lowerBounds == nullptr) {
+          lowerBoundData[k] = vector_t::Zero(rows);
+          upperBoundData[k] = vector_t::Zero(rows);
+        } else {
+          lowerBoundData[k] = (*lowerBounds)[k];
+          upperBoundData[k] = (*upperBounds)[k];
+        }
+        lowerBoundMask[k] = vector_t::Ones(rows);
+        upperBoundMask[k] = vector_t::Ones(rows);
+        for (int row = 0; row < rows; ++row) {
+          if (!std::isfinite(lowerBoundData[k](row))) {
+            lowerBoundMask[k](row) = 0.0;
+            lowerBoundData[k](row) = 0.0;
+          }
+          if (!std::isfinite(upperBoundData[k](row))) {
+            upperBoundMask[k](row) = 0.0;
+            upperBoundData[k](row) = 0.0;
+          }
+        }
+        lowerBoundData[k] -= constr[k].f;
+        upperBoundData[k] -= constr[k].f;
+      };
 
       // k = 0, eliminate initial state
       // numState[0] = 0 --> No need to specify C[0] here
       if (constr[0].f.size() > 0) {
-        boundData[0] = -constr[0].f;
-        boundData[0].noalias() -= constr[0].dfdx * x0;
-        llg[0] = boundData[0].data();
-        uug[0] = boundData[0].data();
+        setFunctionBounds(0);
+        lowerBoundData[0].noalias() -= constr[0].dfdx * x0;
+        upperBoundData[0].noalias() -= constr[0].dfdx * x0;
+        llg[0] = lowerBoundData[0].data();
+        uug[0] = upperBoundData[0].data();
         DD[0] = constr[0].dfdu.data();
       }
 
@@ -248,18 +304,18 @@ class HpipmInterface::Impl {
         if (constr[k].f.size() > 0) {
           CC[k] = constr[k].dfdx.data();
           DD[k] = constr[k].dfdu.data();
-          boundData[k] = -constr[k].f;
-          llg[k] = boundData[k].data();
-          uug[k] = boundData[k].data();
+          setFunctionBounds(k);
+          llg[k] = lowerBoundData[k].data();
+          uug[k] = upperBoundData[k].data();
         }
       }
 
       // k = N, no inputs
       if (constr[N].f.size() > 0) {
         CC[N] = constr[N].dfdx.data();
-        boundData[N] = -constr[N].f;
-        llg[N] = boundData[N].data();
-        uug[N] = boundData[N].data();
+        setFunctionBounds(N);
+        llg[N] = lowerBoundData[N].data();
+        uug[N] = upperBoundData[N].data();
       }
     }
 
@@ -281,6 +337,14 @@ class HpipmInterface::Impl {
     // === Set and solve ===
     d_ocp_qp_set_all(AA.data(), BB.data(), bb.data(), QQ.data(), SS.data(), RR.data(), qq.data(), rr.data(), hidxbx, hlbx, hubx, hidxbu,
                      hlbu, hubu, CC.data(), DD.data(), llg.data(), uug.data(), hZl, hZu, hzl, hzu, hidxs, hlls, hlus, &qp_);
+    if (constraints != nullptr) {
+      for (int k = 0; k <= N; ++k) {
+        if ((*constraints)[k].f.size() > 0) {
+          d_ocp_qp_set_lg_mask(k, lowerBoundMask[k].data(), &qp_);
+          d_ocp_qp_set_ug_mask(k, upperBoundMask[k].data(), &qp_);
+        }
+      }
+    }
     d_ocp_qp_ipm_solve(&qp_, &qpSol_, &arg_, &workspace_);
 
     if (verbose) {
@@ -535,7 +599,16 @@ hpipm_status HpipmInterface::solve(const vector_t& x0, std::vector<VectorFunctio
                                    std::vector<ScalarFunctionQuadraticApproximation>& cost,
                                    std::vector<VectorFunctionLinearApproximation>* constraints, vector_array_t& stateTrajectory,
                                    vector_array_t& inputTrajectory, bool verbose) {
-  return pImpl_->solve(x0, dynamics, cost, constraints, stateTrajectory, inputTrajectory, verbose);
+  return pImpl_->solve(x0, dynamics, cost, constraints, stateTrajectory, inputTrajectory, verbose, nullptr, nullptr);
+}
+
+hpipm_status HpipmInterface::solve(const vector_t& x0, std::vector<VectorFunctionLinearApproximation>& dynamics,
+                                   std::vector<ScalarFunctionQuadraticApproximation>& cost,
+                                   std::vector<VectorFunctionLinearApproximation>* constraints,
+                                   const vector_array_t& lowerBounds, const vector_array_t& upperBounds,
+                                   vector_array_t& stateTrajectory, vector_array_t& inputTrajectory, bool verbose) {
+  return pImpl_->solve(x0, dynamics, cost, constraints, stateTrajectory, inputTrajectory, verbose,
+                       &lowerBounds, &upperBounds);
 }
 
 std::vector<ScalarFunctionQuadraticApproximation> HpipmInterface::getRiccatiCostToGo(const VectorFunctionLinearApproximation& dynamics0,

@@ -41,10 +41,13 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <numeric>
 
 namespace ocs2 {
     namespace {
+        constexpr scalar_t kHpipmUnbounded = std::numeric_limits<scalar_t>::infinity();
+
         sqp::Settings rectifySettings(const OptimalControlProblem &ocp, sqp::Settings &&settings) {
             // True does not make sense if there are no constraints.
             if (ocp.equalityConstraintPtr->empty()) {
@@ -188,6 +191,9 @@ namespace ocs2 {
     }
 
     void SqpSolver::runImpl(scalar_t initTime, const vector_t &initState, scalar_t finalTime) {
+        if (numFreeInitialStates_ > static_cast<size_t>(initState.size())) {
+            throw std::invalid_argument("SqpSolver: free initial state count exceeds state dimension");
+        }
         if (settings_.printSolverStatus || settings_.printLinesearch) {
             std::cerr << "\n++++++++++++++++++++++++++++++++++++++++++++++++++++++";
             std::cerr << "\n+++++++++++++ SQP solver is initialized ++++++++++++++";
@@ -295,14 +301,92 @@ namespace ocs2 {
         auto &deltaXSol = solution.deltaXSol;
         auto &deltaUSol = solution.deltaUSol;
         hpipm_status status;
-        const bool hasStateInputConstraints = !ocpDefinitions_.front().equalityConstraintPtr->empty();
-        if (hasStateInputConstraints && !settings_.projectStateInputEqualityConstraints) {
-            hpipmInterface_.resize(extractSizesFromProblem(dynamics_, cost_, &stateInputEqConstraints_));
-            status =
-                    hpipmInterface_.solve(delta_x0, dynamics_, cost_, &stateInputEqConstraints_, deltaXSol, deltaUSol,
-                                          settings_.printSolverStatus);
+
+        // HPIPM accepts a single general-constraint matrix per node. Stack the
+        // unprojected equalities with state and state-input inequalities, and
+        // distinguish them through two-sided function bounds:
+        //   equality:   0 <= c(dx, du) <= 0
+        //   inequality: 0 <= h(dx, du) <= +infinity   (OCS2 convention h >= 0)
+        const int numNodes = static_cast<int>(cost_.size());
+        std::vector<VectorFunctionLinearApproximation> hardConstraints(numNodes);
+        vector_array_t lowerBounds(numNodes);
+        vector_array_t upperBounds(numNodes);
+        bool hasHardConstraints = false;
+
+        for (int k = 0; k < numNodes; ++k) {
+            const auto &eq = stateInputEqConstraints_[k];
+            const auto &stateIneq = stateIneqConstraints_[k];
+            const int numStateInputIneq =
+                    (k < static_cast<int>(stateInputIneqConstraints_.size()))
+                        ? stateInputIneqConstraints_[k].f.size()
+                        : 0;
+            const int rows = eq.f.size() + stateIneq.f.size() + numStateInputIneq;
+            const int nx = cost_[k].dfdx.size();
+            const int nu = cost_[k].dfdu.size();
+
+            hardConstraints[k] = VectorFunctionLinearApproximation::Zero(rows, nx, nu);
+            lowerBounds[k] = vector_t::Zero(rows);
+            upperBounds[k] = vector_t::Zero(rows);
+            hasHardConstraints = hasHardConstraints || rows > 0;
+
+            int row = 0;
+            auto append = [&](const VectorFunctionLinearApproximation &constraint,
+                              bool equality) {
+                const int count = constraint.f.size();
+                if (count == 0) {
+                    return;
+                }
+                hardConstraints[k].f.segment(row, count) = constraint.f;
+                hardConstraints[k].dfdx.middleRows(row, count) = constraint.dfdx;
+                if (constraint.dfdu.cols() > 0) {
+                    hardConstraints[k].dfdu.middleRows(row, count) = constraint.dfdu;
+                }
+                if (!equality) {
+                    upperBounds[k].segment(row, count).setConstant(kHpipmUnbounded);
+                }
+                row += count;
+            };
+
+            append(eq, true);
+            append(stateIneq, false);
+            if (k < static_cast<int>(stateInputIneqConstraints_.size())) {
+                append(stateInputIneqConstraints_[k], false);
+            }
+        }
+
+        if (numFreeInitialStates_ > 0) {
+            // A QP-only initialization stage makes the auxiliary initial values
+            // free inputs. It has no physical duration, cost, or policy sample.
+            // The first real state keeps its measured prefix; its tail is chosen
+            // by HPIPM. This preserves the existing fixed-x0 HPIPM implementation.
+            const int nx = delta_x0.size();
+            const int np = static_cast<int>(numFreeInitialStates_);
+            initialParameterDynamics_ = VectorFunctionLinearApproximation::Zero(nx, nx, np);
+            initialParameterDynamics_.dfdx.topLeftCorner(nx - np, nx - np).setIdentity();
+            initialParameterDynamics_.dfdu.bottomRows(np).setIdentity();
+            initialParameterCost_ = ScalarFunctionQuadraticApproximation::Zero(nx, np);
+            auto liftedDynamics = dynamics_;
+            auto liftedCost = cost_;
+            liftedDynamics.insert(liftedDynamics.begin(), initialParameterDynamics_);
+            liftedCost.insert(liftedCost.begin(), initialParameterCost_);
+            hardConstraints.insert(hardConstraints.begin(), VectorFunctionLinearApproximation::Zero(0, nx, np));
+            lowerBounds.insert(lowerBounds.begin(), vector_t());
+            upperBounds.insert(upperBounds.begin(), vector_t());
+            hpipmInterface_.resize(extractSizesFromProblem(liftedDynamics, liftedCost, &hardConstraints));
+            status = hpipmInterface_.solve(delta_x0, liftedDynamics, liftedCost, &hardConstraints,
+                                           lowerBounds, upperBounds, deltaXSol, deltaUSol,
+                                           settings_.printSolverStatus);
+            if (status == hpipm_status::SUCCESS) {
+                deltaXSol.erase(deltaXSol.begin());
+                deltaUSol.erase(deltaUSol.begin());
+            }
+        } else if (hasHardConstraints) {
+            hpipmInterface_.resize(extractSizesFromProblem(dynamics_, cost_, &hardConstraints));
+            status = hpipmInterface_.solve(delta_x0, dynamics_, cost_, &hardConstraints,
+                                           lowerBounds, upperBounds, deltaXSol, deltaUSol,
+                                           settings_.printSolverStatus);
         } else {
-            // without constraints, or when using projection, we have an unconstrained QP.
+            // No remaining hard constraints after optional equality projection.
             hpipmInterface_.resize(extractSizesFromProblem(dynamics_, cost_, nullptr));
             status = hpipmInterface_.solve(delta_x0, dynamics_, cost_, nullptr, deltaXSol, deltaUSol,
                                            settings_.printSolverStatus);
@@ -325,7 +409,10 @@ namespace ocs2 {
 
     void SqpSolver::extractValueFunction(const std::vector<AnnotatedTime> &time, const vector_array_t &x) {
         if (settings_.createValueFunction) {
-            valueFunction_ = hpipmInterface_.getRiccatiCostToGo(dynamics_[0], cost_[0]);
+            valueFunction_ = hpipmInterface_.getRiccatiCostToGo(
+                numFreeInitialStates_ ? initialParameterDynamics_ : dynamics_[0],
+                numFreeInitialStates_ ? initialParameterCost_ : cost_[0]);
+            if (numFreeInitialStates_) valueFunction_.erase(valueFunction_.begin());
             // Correct for linearization state
             for (int i = 0; i < time.size(); ++i) {
                 valueFunction_[i].dfdx.noalias() -= valueFunction_[i].dfdxx * x[i];
@@ -337,7 +424,10 @@ namespace ocs2 {
                                                vector_array_t &&u) {
         if (settings_.useFeedbackPolicy) {
             ModeSchedule modeSchedule = this->getReferenceManager().getModeSchedule();
-            matrix_array_t KMatrices = hpipmInterface_.getRiccatiFeedback(dynamics_[0], cost_[0]);
+            matrix_array_t KMatrices = hpipmInterface_.getRiccatiFeedback(
+                numFreeInitialStates_ ? initialParameterDynamics_ : dynamics_[0],
+                numFreeInitialStates_ ? initialParameterCost_ : cost_[0]);
+            if (numFreeInitialStates_) KMatrices.erase(KMatrices.begin());
             if (settings_.projectStateInputEqualityConstraints) {
                 multiple_shooting::remapProjectedGain(constraintsProjection_, KMatrices);
             }
@@ -426,7 +516,8 @@ namespace ocs2 {
         runParallel(std::move(parallelTask));
 
         // Account for initial state in performance
-        const vector_t initDynamicsViolation = initState - x.front();
+        vector_t initDynamicsViolation = initState - x.front();
+        if (numFreeInitialStates_) initDynamicsViolation.tail(numFreeInitialStates_).setZero();
         metrics.front().dynamicsViolation += initDynamicsViolation;
         performance.front().dynamicsViolationSSE += initDynamicsViolation.squaredNorm();
 
@@ -480,7 +571,8 @@ namespace ocs2 {
         runParallel(std::move(parallelTask));
 
         // Account for initial state in performance
-        const vector_t initDynamicsViolation = initState - x.front();
+        vector_t initDynamicsViolation = initState - x.front();
+        if (numFreeInitialStates_) initDynamicsViolation.tail(numFreeInitialStates_).setZero();
         metrics.front().dynamicsViolation += initDynamicsViolation;
         performance.front().dynamicsViolationSSE += initDynamicsViolation.squaredNorm();
 

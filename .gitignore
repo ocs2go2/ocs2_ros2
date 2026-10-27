@@ -29,3 +29,11 @@ runs/
 *.vscode
 gpt _talk.md
 note/
+
+__pycache__/
+
+build/
+
+install/
+
+log/

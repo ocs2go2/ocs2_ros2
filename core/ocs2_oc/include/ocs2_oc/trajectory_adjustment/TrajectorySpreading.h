@@ -29,6 +29,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #pragma once
 
+#include <stdexcept>
+
 #include <ocs2_core/Types.h>
 #include <ocs2_core/reference/ModeSchedule.h>
 
@@ -166,13 +168,26 @@ std::vector<T> TrajectorySpreading::extractEventsArray(const std::vector<T>& arr
 /******************************************************************************************************/
 template <typename T>
 void TrajectorySpreading::adjustTrajectory(std::vector<T>& trajectory) const {
-  // erase segment of trajectory associated to mismatched modes
-  trajectory.erase(trajectory.begin() + eraseFromIndex_, trajectory.end());
-
-  // extract spreading values beforehand since they might be overridden
+  if (eraseFromIndex_ > trajectory.size()) {
+    throw std::out_of_range("TrajectorySpreading: trajectory shorter than spreading strategy");
+  }
+  for (size_t i = 0; i < spreadingValueIndices_.size(); ++i) {
+    if (spreadingValueIndices_[i] >= trajectory.size() || beginIndices_[i] > endIndices_[i] ||
+        endIndices_[i] > eraseFromIndex_) {
+      throw std::out_of_range("TrajectorySpreading: spreading outside retained trajectory");
+    }
+  }
+  // Extract spreading values from the intact warm-start trajectory. Some
+  // values deliberately come from the portion that will be truncated (for
+  // example when an event is spread backward past a later mode mismatch), so
+  // erasing first can invalidate both the indices and the referenced objects.
   std::vector<T> spreadingValues(spreadingValueIndices_.size());
   std::transform(spreadingValueIndices_.begin(), spreadingValueIndices_.end(), spreadingValues.begin(),
                  [&](const size_t& ind) { return trajectory[ind]; });
+
+  // Erase the segment associated with mismatched modes only after all source
+  // values have been copied. The retained prefix remains the SQP warm start.
+  trajectory.erase(trajectory.begin() + eraseFromIndex_, trajectory.end());
 
   // spread
   for (size_t i = 0; i < spreadingValueIndices_.size(); i++) {

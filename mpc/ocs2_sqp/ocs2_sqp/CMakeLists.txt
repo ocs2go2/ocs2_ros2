@@ -69,6 +69,7 @@ if (BUILD_TESTING)
             test/testCircularKinematics.cpp
             test/testSwitchedProblem.cpp
             test/testUnconstrained.cpp
+            test/testFreeInitialState.cpp
             test/testValuefunction.cpp
     )
     ament_target_dependencies(test_${PROJECT_NAME}

@@ -71,7 +71,10 @@ namespace ocs2 {
         // the size of the window where the active modes are identical.
         // this means: mode[firstMatchingModeIndex + w] != updatedMode[updatedFirstMatchingModeIndex + w]
         size_t w = 0;
-        while (oldStartIndexOfMatchedSequence < oldModeSchedule.modeSequence.size()) {
+        // Only modes represented by the warm-start trajectory can be reused.
+        // Searching later schedule entries can create a reversed mismatch range
+        // and spreading source indices beyond the trajectory's last sample.
+        while (oldStartIndexOfMatchedSequence <= oldLastActiveModeIndex) {
             // +1 to include the last active mode
             const auto mismatchedIndex = std::mismatch(
                 oldModeSchedule.modeSequence.cbegin() + oldStartIndexOfMatchedSequence,
@@ -129,11 +132,15 @@ namespace ocs2 {
         // If the last active mode of the old mode schedule is NOT matched but the last active mode of the new mode schedule is matched, that
         // indicates the old ending event time need to be spread till the end of trajectories.
         // If neither new last active mode and old last active mode is matched, we have to compare the corresponding ending event time.
-        const bool isLastActiveModeOfOldModeSequenceMatched =
-                oldStartIndexOfMatchedSequence + w - 1 == oldLastActiveModeIndex;
-        const bool isLastActiveModeOfNewModeSequenceMatched =
-                newStartIndexOfMatchedSequence + w - 1 == newLastActiveModeIndex;
-        if (!isLastActiveModeOfOldModeSequenceMatched &&
+        bool isLastActiveModeOfOldModeSequenceMatched = false;
+        bool isLastActiveModeOfNewModeSequenceMatched = false;
+        if (w > 0) {
+            isLastActiveModeOfOldModeSequenceMatched =
+                    oldStartIndexOfMatchedSequence + w - 1 == oldLastActiveModeIndex;
+            isLastActiveModeOfNewModeSequenceMatched =
+                    newStartIndexOfMatchedSequence + w - 1 == newLastActiveModeIndex;
+        }
+        if (w > 0 && !isLastActiveModeOfOldModeSequenceMatched &&
             (isLastActiveModeOfNewModeSequenceMatched || oldModeSchedule.eventTimes[
                  oldStartIndexOfMatchedSequence + w - 1] <
              newModeSchedule.eventTimes[newStartIndexOfMatchedSequence + w - 1])) {
@@ -169,7 +176,7 @@ namespace ocs2 {
         status_.willPerformTrajectorySpreading = !spreadingValueIndices_.empty();
 
         // debug print
-        if (debugPrint_) {
+        if (debugPrint_ && w > 0) {
             const auto oldFirstMatchedModeItr = oldModeSchedule.modeSequence.begin() + oldStartIndexOfMatchedSequence;
             const auto newFirstMatchedModeItr = newModeSchedule.modeSequence.begin() + newStartIndexOfMatchedSequence;
 
@@ -350,13 +357,16 @@ namespace ocs2 {
                 const size_t beginIndex = (j == 0
                                                ? oldPostEventIndices[j]
                                                : std::max(oldPostEventIndices[j], newPostEventIndices[j - 1]));
-                beginIndices_.push_back(beginIndex);
-                endIndices_.push_back(newPostEventIndices[j]);
-                spreadingValueIndices_.push_back(oldPreEventIndex);
-
-                // Check the assumption that zero length adjustment is excluded. Note that oldPostEventIndices[j] and newPostEventIndices[j - 1]
-                // must be different.
-                assert(beginIndices_.back() != endIndices_.back());
+                // A delayed final matched event can coincide with the first
+                // mismatched event. lower_bound truncates at that timestamp,
+                // while newPostEventIndices uses upper_bound (one later on an
+                // exact grid hit). Never write the already-destroyed tail.
+                const size_t endIndex = std::min(newPostEventIndices[j], eraseFromIndex_);
+                if (beginIndex < endIndex) {
+                    beginIndices_.push_back(beginIndex);
+                    endIndices_.push_back(endIndex);
+                    spreadingValueIndices_.push_back(oldPreEventIndex);
+                }
             }
 
             // the first index can be post event index but it is meaningless to store it in the indices array.

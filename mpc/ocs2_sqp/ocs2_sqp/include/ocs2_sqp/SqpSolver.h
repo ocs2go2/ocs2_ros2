@@ -63,6 +63,10 @@ namespace ocs2 {
 
         void reset() override;
 
+        // Trailing auxiliary states are optimization parameters, not measured
+        // initial conditions. Configure before the first solve; default fixes all states.
+        void setNumFreeInitialStates(size_t count) { numFreeInitialStates_ = count; }
+
         scalar_t getFinalTime() const override { return primalSolution_.timeTrajectory_.back(); };
 
         void getPrimalSolution(scalar_t finalTime, PrimalSolution *primalSolutionPtr) const override {
@@ -95,6 +99,9 @@ namespace ocs2 {
         }
 
     private:
+        size_t numFreeInitialStates_ = 0;
+        VectorFunctionLinearApproximation initialParameterDynamics_;
+        ScalarFunctionQuadraticApproximation initialParameterCost_;
         void runImpl(scalar_t initTime, const vector_t &initState, scalar_t finalTime) override;
 
         void runImpl(scalar_t initTime, const vector_t &initState, scalar_t finalTime,
