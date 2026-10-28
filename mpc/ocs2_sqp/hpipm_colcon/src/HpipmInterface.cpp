@@ -347,7 +347,9 @@ class HpipmInterface::Impl {
     }
     d_ocp_qp_ipm_solve(&qp_, &qpSol_, &arg_, &workspace_);
 
-    if (verbose) {
+    int diagnosticStatus = 0;
+    d_ocp_qp_ipm_get_status(&workspace_, &diagnosticStatus);
+    if (verbose || diagnosticStatus != 0) {
       printStatus();
     }
 

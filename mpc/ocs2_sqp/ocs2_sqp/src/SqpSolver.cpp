@@ -43,6 +43,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <iostream>
 #include <limits>
 #include <numeric>
+#include <sstream>
+#include <cstdlib>
+#include <cstdint>
 
 namespace ocs2 {
     namespace {
@@ -239,7 +242,19 @@ namespace ocs2 {
             // Solve QP
             solveQpTimer_.startTimer();
             const vector_t delta_x0 = initState - x[0];
-            const auto deltaSolution = getOCPSolution(delta_x0);
+            OcpSubproblemSolution deltaSolution;
+            try {
+                deltaSolution = getOCPSolution(delta_x0);
+            } catch (...) {
+                if (const char* path = std::getenv("OCS2_QP_FAILURE_FILE")) {
+                    std::ofstream trace(std::string(path) + ".trajectory");
+                    trace << std::setprecision(17);
+                    trace << "init_time " << initTime << " sqp_iteration " << iter << "\n";
+                    for (size_t k = 0; k < x.size(); ++k)
+                        trace << k << " " << timeDiscretization[k].time << " " << x[k].transpose() << "\n";
+                }
+                throw;
+            }
             extractValueFunction(timeDiscretization, x);
             solveQpTimer_.endTimer();
 
@@ -393,7 +408,47 @@ namespace ocs2 {
         }
 
         if (status != hpipm_status::SUCCESS) {
-            throw std::runtime_error("[SqpSolver] Failed to solve QP");
+            // Opt-in failure-only snapshot for offline feasibility analysis.
+            // No file IO on successful solves; no solver settings are changed.
+            if (const char* path = std::getenv("OCS2_QP_FAILURE_FILE")) {
+                std::ofstream dump(path, std::ios::binary);
+                auto integer = [&](int64_t value) { dump.write(reinterpret_cast<const char*>(&value), sizeof(value)); };
+                auto matrix = [&](const auto& value) {
+                    integer(value.rows()); integer(value.cols());
+                    dump.write(reinterpret_cast<const char*>(value.data()), sizeof(scalar_t) * value.size());
+                };
+                dump.write("OCS2QP01", 8);
+                integer(numFreeInitialStates_);
+                matrix(delta_x0);
+                integer(cost_.size());
+                for (const auto& cost : cost_) {
+                    matrix(cost.dfdx); matrix(cost.dfdu); matrix(cost.dfdxx);
+                    matrix(cost.dfduu); matrix(cost.dfdux);
+                }
+                integer(dynamics_.size());
+                for (const auto& dynamics : dynamics_) {
+                    matrix(dynamics.f); matrix(dynamics.dfdx); matrix(dynamics.dfdu);
+                }
+                integer(hardConstraints.size());
+                for (size_t k = 0; k < hardConstraints.size(); ++k) {
+                    matrix(hardConstraints[k].f); matrix(hardConstraints[k].dfdx); matrix(hardConstraints[k].dfdu);
+                    matrix(lowerBounds[k]); matrix(upperBounds[k]);
+                }
+                if (dump.good()) std::cerr << "[SqpSolver] Failed QP saved: " << path << std::endl;
+            }
+            std::ostringstream detail;
+            detail << "[SqpSolver] Failed to solve QP: hpipm_status=" << static_cast<int>(status)
+                   << " (0=SUCCESS,1=MAX_ITER,2=MIN_STEP,3=NAN_SOL,4=INCONS_EQ)";
+            if (numFreeInitialStates_ == 0 && !stateIneqConstraints_.empty() &&
+                stateIneqConstraints_.front().f.size() > 0) {
+                const auto& initial = stateIneqConstraints_.front();
+                const vector_t fixedValue = initial.f + initial.dfdx * delta_x0;
+                Eigen::Index row;
+                detail << "; initial_state_ineq_min=" << fixedValue.minCoeff(&row)
+                       << "; initial_state_ineq_row=" << row
+                       << "; initial_state_ineq_values=" << fixedValue.transpose();
+            }
+            throw std::runtime_error(detail.str());
         }
 
         // to determine if the solution is a descent direction for the cost: compute gradient(cost)' * [dx; du]
