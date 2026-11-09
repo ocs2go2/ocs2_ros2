@@ -69,6 +69,7 @@ if (BUILD_TESTING)
             test/testCircularKinematics.cpp
             test/testSwitchedProblem.cpp
             test/testUnconstrained.cpp
+            test/testSqpSettings.cpp
             test/testFreeInitialState.cpp
             test/testValuefunction.cpp
     )

@@ -29,6 +29,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "ocs2_sqp/SqpSettings.h"
 
+#include <stdexcept>
 #include <boost/property_tree/info_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
 
@@ -48,6 +49,11 @@ namespace ocs2::sqp {
         }
 
         loadData::loadPtreeValue(pt, settings.sqpIteration, fieldName + ".sqpIteration", verbose);
+        loadData::loadPtreeValue(pt, settings.hpipmSettings.iter_max, fieldName + ".hpipm.iter_max", verbose);
+        if (settings.hpipmSettings.iter_max <= 0) {
+            throw std::invalid_argument(fieldName + ".hpipm.iter_max must be positive");
+        }
+        std::cerr << "[SQP] HPIPM iter_max=" << settings.hpipmSettings.iter_max << std::endl;
         loadData::loadPtreeValue(pt, settings.deltaTol, fieldName + ".deltaTol", verbose);
         loadData::loadPtreeValue(pt, settings.alpha_decay, fieldName + ".alpha_decay", verbose);
         loadData::loadPtreeValue(pt, settings.alpha_min, fieldName + ".alpha_min", verbose);
