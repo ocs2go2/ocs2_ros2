@@ -53,6 +53,15 @@ namespace ocs2 {
         /** Checks if the collection has no elements */
         bool empty() const { return terms_.empty(); }
 
+        // Names in concatenation order, for failure-only diagnostic row mapping.
+        std::vector<std::string> getTermNames() const {
+            std::vector<std::string> names(terms_.size());
+            for (const auto& entry : termNameMap_) names[entry.second] = entry.first;
+            return names;
+        }
+        const T& getTerm(size_t index) const { return *terms_.at(index); }
+
+
         /** Erases all elements from the Collection. */
         void clear();
 

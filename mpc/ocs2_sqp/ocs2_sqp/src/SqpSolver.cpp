@@ -28,6 +28,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ******************************************************************************/
 
 #include "ocs2_sqp/SqpSolver.h"
+#include "ocs2_sqp/SqpFailureDiagnostics.h"
+#include <boost/property_tree/json_parser.hpp>
 
 #include <ocs2_oc/multiple_shooting/Helpers.h>
 #include <ocs2_oc/multiple_shooting/Initialization.h>
@@ -252,6 +254,53 @@ namespace ocs2 {
                     trace << "init_time " << initTime << " sqp_iteration " << iter << "\n";
                     for (size_t k = 0; k < x.size(); ++k)
                         trace << k << " " << timeDiscretization[k].time << " " << x[k].transpose() << "\n";
+                    // Do not replace the original solver exception if diagnostics fail.
+                    boost::property_tree::ptree metadata;
+                    try {
+                        metadata.put("schema_version",1);
+                        metadata.put("init_time",initTime); metadata.put("sqp_iteration",iter);
+                        metadata.put("free_initial_states",numFreeInitialStates_);
+                        std::ifstream binary(path,std::ios::binary);
+                        if (!binary) throw std::runtime_error("Failure QP snapshot missing");
+                        uint64_t hash=14695981039346656037ULL; char byte;
+                        while (binary.get(byte)) { hash^=static_cast<unsigned char>(byte); hash*=1099511628211ULL; }
+                        std::ostringstream fingerprint; fingerprint << std::hex << hash;
+                        metadata.put("snapshot_fnv64",fingerprint.str());
+                        boost::property_tree::ptree rows;
+                        auto& problem=ocpDefinitions_.front();
+                        for (size_t k=0;k<x.size();++k) {
+                            const bool event=timeDiscretization[k].event==AnnotatedTime::Event::PreEvent;
+                            const scalar_t t=event ? timeDiscretization[k].time : getIntervalStart(timeDiscretization[k]);
+                            const size_t mode=getReferenceManager().getModeSchedule().modeAtTime(t);
+                            const vector_t input=k<u.size() ? u[k] : vector_t();
+                            size_t offset=0;
+                            if (stateInputEqConstraints_[k].f.size())
+                                sqp::appendConstraintDiagnostics(rows,*problem.equalityConstraintPtr,
+                                    stateInputEqConstraints_[k].f.size(),"state_input_equality",k,t,mode,x[k],input,offset);
+                            if (event)
+                                sqp::appendConstraintDiagnostics(rows,*problem.preJumpInequalityConstraintPtr,
+                                    stateIneqConstraints_[k].f.size(),"prejump_inequality",k,t,mode,x[k],input,offset);
+                            else if (k+1==x.size())
+                                sqp::appendConstraintDiagnostics(rows,*problem.finalInequalityConstraintPtr,
+                                    stateIneqConstraints_[k].f.size(),"terminal_inequality",k,t,mode,x[k],input,offset);
+                            else {
+                                sqp::appendConstraintDiagnostics(rows,*problem.stateInequalityConstraintPtr,
+                                    stateIneqConstraints_[k].f.size(),"state_inequality",k,t,mode,x[k],input,offset);
+                                sqp::appendConstraintDiagnostics(rows,*problem.inequalityConstraintPtr,
+                                    stateInputIneqConstraints_[k].f.size(),"state_input_inequality",k,t,mode,x[k],input,offset);
+                            }
+                        }
+                        metadata.add_child("rows",rows); metadata.put("mapping_valid",true);
+                    } catch (const std::exception& error) {
+                        metadata.put("mapping_valid",false); metadata.put("diagnostics_error",error.what());
+                    }
+                    try {
+                        boost::property_tree::write_json(std::string(path)+".metadata.json",metadata);
+                        std::cerr << "[SqpSolver] Failure metadata saved: " << path << ".metadata.json" << std::endl;
+                    } catch (const std::exception& error) {
+                        std::cerr << "[SqpSolver] Could not save failure metadata: " << error.what() << std::endl;
+                    }
+
                 }
                 throw;
             }
