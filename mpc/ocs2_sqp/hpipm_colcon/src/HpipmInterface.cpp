@@ -520,6 +520,21 @@ class HpipmInterface::Impl {
     return RiccatiCostToGo;
   }
 
+  int getLastIterations() {
+    int iter = 0;
+    d_ocp_qp_ipm_get_iter(&workspace_, &iter);
+    return iter;
+  }
+
+  std::array<scalar_t, 4> getLastMaxResiduals() {
+    std::array<scalar_t, 4> res{};
+    d_ocp_qp_ipm_get_max_res_stat(&workspace_, &res[0]);
+    d_ocp_qp_ipm_get_max_res_eq(&workspace_, &res[1]);
+    d_ocp_qp_ipm_get_max_res_ineq(&workspace_, &res[2]);
+    d_ocp_qp_ipm_get_max_res_comp(&workspace_, &res[3]);
+    return res;
+  }
+
   void printStatus() {
     int hpipmStatus = -1;
     d_ocp_qp_ipm_get_status(&workspace_, &hpipmStatus);
@@ -624,6 +639,14 @@ matrix_array_t HpipmInterface::getRiccatiFeedback(const VectorFunctionLinearAppr
 vector_array_t HpipmInterface::getRiccatiFeedforward(const VectorFunctionLinearApproximation& dynamics0,
                                                      const ScalarFunctionQuadraticApproximation& cost0) {
   return pImpl_->getRiccatiFeedforward(dynamics0, cost0);
+}
+
+int HpipmInterface::getLastIterations() const {
+  return pImpl_->getLastIterations();
+}
+
+std::array<scalar_t, 4> HpipmInterface::getLastMaxResiduals() const {
+  return pImpl_->getLastMaxResiduals();
 }
 
 }  // namespace ocs2

@@ -48,10 +48,55 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <sstream>
 #include <cstdlib>
 #include <cstdint>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <map>
 
 namespace ocs2 {
     namespace {
         constexpr scalar_t kHpipmUnbounded = std::numeric_limits<scalar_t>::infinity();
+
+        // Opt-in per-QP diagnostics (OCS2_MPC_SOLVE_LOG_FILE). Kept out of SqpSolver.h so
+        // dependent packages need no ABI change; the MPC runs a single solver thread.
+        struct LastQpRecord {
+            int status = -1;
+            int iterations = -1;
+            std::array<scalar_t, 4> residuals{{NAN, NAN, NAN, NAN}};
+        };
+        LastQpRecord lastQpRecord;
+
+        struct IneqGroupStats {
+            size_t rows = 0, violated = 0, nearActive = 0;
+            scalar_t minValue = std::numeric_limits<scalar_t>::infinity();
+            scalar_t minTime = NAN;
+        };
+
+        // Accumulate per-group statistics of an evaluated inequality vector (h >= 0) using
+        // the same active-term row order as the collection. Group = name after the last '_'
+        // (e.g. "FL_foot_footPlacementCbf" -> "footPlacementCbf"). Returns false on mismatch.
+        template <typename Collection>
+        bool accumulateIneqStats(std::map<std::string, IneqGroupStats> &groups, const Collection &collection,
+                                 const vector_t &values, scalar_t time, size_t &offset) {
+            const auto names = collection.getTermNames();
+            for (size_t i = 0; i < names.size(); ++i) {
+                const auto &term = collection.getTerm(i);
+                if (!term.isActive(time)) continue;
+                const size_t n = term.getNumConstraints(time);
+                if (offset + n > static_cast<size_t>(values.size())) return false;
+                const auto pos = names[i].rfind('_');
+                auto &g = groups[pos == std::string::npos ? names[i] : names[i].substr(pos + 1)];
+                for (size_t j = 0; j < n; ++j) {
+                    const scalar_t v = values[offset + j];
+                    ++g.rows;
+                    if (v < -1e-6) ++g.violated;
+                    if (v < 1e-3) ++g.nearActive;
+                    if (v < g.minValue) { g.minValue = v; g.minTime = time; }
+                }
+                offset += n;
+            }
+            return true;
+        }
 
         sqp::Settings rectifySettings(const OptimalControlProblem &ocp, sqp::Settings &&settings) {
             // True does not make sense if there are no constraints.
@@ -245,9 +290,64 @@ namespace ocs2 {
             solveQpTimer_.startTimer();
             const vector_t delta_x0 = initState - x[0];
             OcpSubproblemSolution deltaSolution;
+            const char *solveLogPath = std::getenv("OCS2_MPC_SOLVE_LOG_FILE");
+            const auto qpWallStart = std::chrono::steady_clock::now();
+            auto writeSolveLog = [&](bool ok) {
+                if (!solveLogPath) return;
+                try {
+                    const scalar_t qpMs = std::chrono::duration<scalar_t, std::milli>(
+                        std::chrono::steady_clock::now() - qpWallStart).count();
+                    std::map<std::string, IneqGroupStats> groups;
+                    bool mappingValid = true;
+                    auto &problem = ocpDefinitions_.front();
+                    for (size_t k = 0; k < x.size() && mappingValid; ++k) {
+                        const bool event = timeDiscretization[k].event == AnnotatedTime::Event::PreEvent;
+                        const scalar_t t = event ? timeDiscretization[k].time : getIntervalStart(timeDiscretization[k]);
+                        size_t offset = 0;
+                        if (k < stateIneqConstraints_.size() && stateIneqConstraints_[k].f.size()) {
+                            const auto &values = stateIneqConstraints_[k].f;
+                            if (event) mappingValid = accumulateIneqStats(groups, *problem.preJumpInequalityConstraintPtr, values, t, offset);
+                            else if (k + 1 == x.size()) mappingValid = accumulateIneqStats(groups, *problem.finalInequalityConstraintPtr, values, t, offset);
+                            else mappingValid = accumulateIneqStats(groups, *problem.stateInequalityConstraintPtr, values, t, offset);
+                            mappingValid = mappingValid && offset == static_cast<size_t>(values.size());
+                        }
+                        offset = 0;
+                        if (!event && k + 1 < x.size() && k < stateInputIneqConstraints_.size() &&
+                            stateInputIneqConstraints_[k].f.size()) {
+                            const auto &values = stateInputIneqConstraints_[k].f;
+                            mappingValid = mappingValid && accumulateIneqStats(groups, *problem.inequalityConstraintPtr, values, t, offset) &&
+                                           offset == static_cast<size_t>(values.size());
+                        }
+                    }
+                    std::ofstream out(solveLogPath, std::ios::app);
+                    out << std::setprecision(10) << "{\"init_time\":" << initTime << ",\"sqp_iteration\":" << iter
+                        << ",\"ok\":" << (ok ? "true" : "false") << ",\"hpipm_status\":" << lastQpRecord.status
+                        << ",\"hpipm_iterations\":" << lastQpRecord.iterations
+                        << ",\"hpipm_iter_max\":" << settings_.hpipmSettings.iter_max
+                        << ",\"res_stat\":" << lastQpRecord.residuals[0] << ",\"res_eq\":" << lastQpRecord.residuals[1]
+                        << ",\"res_ineq\":" << lastQpRecord.residuals[2] << ",\"res_comp\":" << lastQpRecord.residuals[3]
+                        << ",\"lq_ms\":" << linearQuadraticApproximationTimer_.getLastIntervalInMilliseconds()
+                        << ",\"qp_ms\":" << qpMs << ",\"nodes\":" << x.size()
+                        << ",\"mapping_valid\":" << (mappingValid ? "true" : "false") << ",\"ineq\":{";
+                    bool first = true;
+                    for (const auto &entry : groups) {
+                        const auto &g = entry.second;
+                        out << (first ? "" : ",") << '"' << entry.first << "\":{\"rows\":" << g.rows
+                            << ",\"violated\":" << g.violated << ",\"near_active\":" << g.nearActive
+                            << ",\"min\":" << (std::isfinite(g.minValue) ? g.minValue : 0.0)
+                            << ",\"min_time\":" << (std::isfinite(g.minTime) ? g.minTime : -1.0) << '}';
+                        first = false;
+                    }
+                    out << "}}\n";
+                } catch (const std::exception &error) {
+                    std::cerr << "[SqpSolver] solve log failed: " << error.what() << std::endl;
+                }
+            };
             try {
                 deltaSolution = getOCPSolution(delta_x0);
+                writeSolveLog(true);
             } catch (...) {
+                writeSolveLog(false);
                 if (const char* path = std::getenv("OCS2_QP_FAILURE_FILE")) {
                     std::ofstream trace(std::string(path) + ".trajectory");
                     trace << std::setprecision(17);
@@ -361,6 +461,7 @@ namespace ocs2 {
 
     SqpSolver::OcpSubproblemSolution SqpSolver::getOCPSolution(const vector_t &delta_x0) {
         // Solve the QP
+        lastQpRecord = LastQpRecord();  // no stale values if this solve throws early
         OcpSubproblemSolution solution;
         auto &deltaXSol = solution.deltaXSol;
         auto &deltaUSol = solution.deltaUSol;
@@ -455,6 +556,10 @@ namespace ocs2 {
             status = hpipmInterface_.solve(delta_x0, dynamics_, cost_, nullptr, deltaXSol, deltaUSol,
                                            settings_.printSolverStatus);
         }
+
+        lastQpRecord.status = static_cast<int>(status);
+        lastQpRecord.iterations = hpipmInterface_.getLastIterations();
+        lastQpRecord.residuals = hpipmInterface_.getLastMaxResiduals();
 
         if (status != hpipm_status::SUCCESS) {
             // Opt-in failure-only snapshot for offline feasibility analysis.

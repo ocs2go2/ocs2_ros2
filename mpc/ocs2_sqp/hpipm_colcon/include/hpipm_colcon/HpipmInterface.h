@@ -29,6 +29,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #pragma once
 
+#include <array>
 #include <memory>
 
 extern "C" {
@@ -131,6 +132,12 @@ class HpipmInterface {
    */
   vector_array_t getRiccatiFeedforward(const VectorFunctionLinearApproximation& dynamics0,
                                        const ScalarFunctionQuadraticApproximation& cost0);
+
+  /** Number of IPM iterations of the last solve (diagnostics only). */
+  int getLastIterations() const;
+
+  /** Max residuals {stationarity, equality, inequality, complementarity} of the last solve. */
+  std::array<scalar_t, 4> getLastMaxResiduals() const;
 
  private:
   class Impl;
