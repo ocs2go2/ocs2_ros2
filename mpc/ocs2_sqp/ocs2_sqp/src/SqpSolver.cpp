@@ -37,6 +37,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <ocs2_oc/multiple_shooting/PerformanceIndexComputation.h>
 #include <ocs2_oc/multiple_shooting/Transcription.h>
 #include <ocs2_oc/oc_problem/OcpSize.h>
+#include <ocs2_core/soft_constraint/StateInputSoftConstraint.h>
 #include <ocs2_oc/trajectory_adjustment/TrajectorySpreadingHelperFunctions.h>
 
 #include <boost/filesystem.hpp>
@@ -72,9 +73,21 @@ namespace ocs2 {
             scalar_t minTime = NAN;
         };
 
+        // Group = term name after the last '_' (e.g. "FL_foot_footPlacementCbf" -> "footPlacementCbf").
+        IneqGroupStats &groupFor(std::map<std::string, IneqGroupStats> &groups, const std::string &name) {
+            const auto pos = name.rfind('_');
+            return groups[pos == std::string::npos ? name : name.substr(pos + 1)];
+        }
+
+        void addRow(IneqGroupStats &g, scalar_t v, scalar_t time) {
+            ++g.rows;
+            if (v < -1e-6) ++g.violated;
+            if (v < 1e-3) ++g.nearActive;
+            if (v < g.minValue) { g.minValue = v; g.minTime = time; }
+        }
+
         // Accumulate per-group statistics of an evaluated inequality vector (h >= 0) using
-        // the same active-term row order as the collection. Group = name after the last '_'
-        // (e.g. "FL_foot_footPlacementCbf" -> "footPlacementCbf"). Returns false on mismatch.
+        // the same active-term row order as the collection. Returns false on mismatch.
         template <typename Collection>
         bool accumulateIneqStats(std::map<std::string, IneqGroupStats> &groups, const Collection &collection,
                                  const vector_t &values, scalar_t time, size_t &offset) {
@@ -84,18 +97,28 @@ namespace ocs2 {
                 if (!term.isActive(time)) continue;
                 const size_t n = term.getNumConstraints(time);
                 if (offset + n > static_cast<size_t>(values.size())) return false;
-                const auto pos = names[i].rfind('_');
-                auto &g = groups[pos == std::string::npos ? names[i] : names[i].substr(pos + 1)];
-                for (size_t j = 0; j < n; ++j) {
-                    const scalar_t v = values[offset + j];
-                    ++g.rows;
-                    if (v < -1e-6) ++g.violated;
-                    if (v < 1e-3) ++g.nearActive;
-                    if (v < g.minValue) { g.minValue = v; g.minTime = time; }
-                }
+                auto &g = groupFor(groups, names[i]);
+                for (size_t j = 0; j < n; ++j) addRow(g, values[offset + j], time);
                 offset += n;
             }
             return true;
+        }
+
+        // Relaxed (cost) constraints are not QP rows. For soft terms whose wrapped constraint
+        // opts into diagnostics, evaluate h >= 0 at the current iterate (the same point the
+        // hard rows are linearized at) so hard and relaxed runs report the same metric.
+        void accumulateSoftStats(std::map<std::string, IneqGroupStats> &groups, const StateInputCostCollection &collection,
+                                 scalar_t time, const vector_t &x, const vector_t &u, const PreComputation &preComp) {
+            const auto names = collection.getTermNames();
+            for (size_t i = 0; i < names.size(); ++i) {
+                const auto *soft = dynamic_cast<const StateInputSoftConstraint *>(&collection.getTerm(i));
+                if (soft == nullptr || !soft->isActive(time)) continue;
+                const auto &constraint = soft->get();
+                if (dynamic_cast<const ConstraintDiagnosticsProvider *>(&constraint) == nullptr) continue;
+                const vector_t values = constraint.getValue(time, x, u, preComp);
+                auto &g = groupFor(groups, names[i]);
+                for (Eigen::Index j = 0; j < values.size(); ++j) addRow(g, values[j], time);
+            }
         }
 
         sqp::Settings rectifySettings(const OptimalControlProblem &ocp, sqp::Settings &&settings) {
@@ -297,7 +320,7 @@ namespace ocs2 {
                 try {
                     const scalar_t qpMs = std::chrono::duration<scalar_t, std::milli>(
                         std::chrono::steady_clock::now() - qpWallStart).count();
-                    std::map<std::string, IneqGroupStats> groups;
+                    std::map<std::string, IneqGroupStats> groups, softGroups;
                     bool mappingValid = true;
                     auto &problem = ocpDefinitions_.front();
                     for (size_t k = 0; k < x.size() && mappingValid; ++k) {
@@ -318,6 +341,8 @@ namespace ocs2 {
                             mappingValid = mappingValid && accumulateIneqStats(groups, *problem.inequalityConstraintPtr, values, t, offset) &&
                                            offset == static_cast<size_t>(values.size());
                         }
+                        if (!event && k + 1 < x.size() && k < u.size())
+                            accumulateSoftStats(softGroups, *problem.softConstraintPtr, t, x[k], u[k], *problem.preComputationPtr);
                     }
                     std::ofstream out(solveLogPath, std::ios::app);
                     out << std::setprecision(10) << "{\"init_time\":" << initTime << ",\"sqp_iteration\":" << iter
@@ -328,17 +353,24 @@ namespace ocs2 {
                         << ",\"res_ineq\":" << lastQpRecord.residuals[2] << ",\"res_comp\":" << lastQpRecord.residuals[3]
                         << ",\"lq_ms\":" << linearQuadraticApproximationTimer_.getLastIntervalInMilliseconds()
                         << ",\"qp_ms\":" << qpMs << ",\"nodes\":" << x.size()
-                        << ",\"mapping_valid\":" << (mappingValid ? "true" : "false") << ",\"ineq\":{";
-                    bool first = true;
-                    for (const auto &entry : groups) {
-                        const auto &g = entry.second;
-                        out << (first ? "" : ",") << '"' << entry.first << "\":{\"rows\":" << g.rows
-                            << ",\"violated\":" << g.violated << ",\"near_active\":" << g.nearActive
-                            << ",\"min\":" << (std::isfinite(g.minValue) ? g.minValue : 0.0)
-                            << ",\"min_time\":" << (std::isfinite(g.minTime) ? g.minTime : -1.0) << '}';
-                        first = false;
-                    }
-                    out << "}}\n";
+                        << ",\"mapping_valid\":" << (mappingValid ? "true" : "false");
+                    auto writeGroups = [&out](const char *key, const std::map<std::string, IneqGroupStats> &stats) {
+                        out << ",\"" << key << "\":{";
+                        bool first = true;
+                        for (const auto &entry : stats) {
+                            const auto &g = entry.second;
+                            out << (first ? "" : ",") << '"' << entry.first << "\":{\"rows\":" << g.rows
+                                << ",\"violated\":" << g.violated << ",\"near_active\":" << g.nearActive
+                                << ",\"min\":" << (std::isfinite(g.minValue) ? g.minValue : 0.0)
+                                << ",\"min_time\":" << (std::isfinite(g.minTime) ? g.minTime : -1.0) << '}';
+                            first = false;
+                        }
+                        out << '}';
+                    };
+                    writeGroups("ineq", groups);
+                    // Relaxed constraints evaluated at the iterate; not QP rows.
+                    writeGroups("soft", softGroups);
+                    out << "}\n";
                 } catch (const std::exception &error) {
                     std::cerr << "[SqpSolver] solve log failed: " << error.what() << std::endl;
                 }

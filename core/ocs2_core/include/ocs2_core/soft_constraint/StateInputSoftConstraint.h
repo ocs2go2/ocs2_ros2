@@ -78,6 +78,12 @@ class StateInputSoftConstraint final : public StateInputCost {
     return dynamic_cast<Derived&>(*constraintPtr_);
   }
 
+  template <typename Derived = StateInputConstraint>
+  const Derived& get() const {
+    static_assert(std::is_base_of<StateInputConstraint, Derived>::value, "Template argument must derive from StateInputConstraint");
+    return dynamic_cast<const Derived&>(*constraintPtr_);
+  }
+
   StateInputSoftConstraint* clone() const override;
 
   bool isActive(scalar_t time) const override;
