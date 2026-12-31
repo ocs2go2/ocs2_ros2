@@ -3,17 +3,20 @@ project(hpipm_colcon)
 
 set(CMAKE_BUILD_TYPE Release)
 
+# The same HPIPM commit on every architecture: later ones do not build against the BLASFEO commit of blasfeo_colcon
+set(GIT_TAG "255ffdf38d3a5e2c3285b29568ce65ae286e5faf")
+
 # Set TARGET based on the processor architecture
 if(CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
     message(STATUS "Building for Intel x86_64 architecture")
     set(TARGET "AVX")
-    set(GIT_TAG "255ffdf38d3a5e2c3285b29568ce65ae286e5faf")
 elseif(CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")
     message(STATUS "Building for ARM64 architecture")
-    set(TARGET "GENERIC")
+    # CACHE FORCE: HPIPM declares TARGET as a cache entry (default AVX), which replaces a plain variable
+    set(TARGET "GENERIC" CACHE STRING "HPIPM CPU target" FORCE)
 else()
     message(STATUS "Building for unknown architecture")
-    set(TARGET "GENERIC")
+    set(TARGET "GENERIC" CACHE STRING "HPIPM CPU target" FORCE)
 endif()
 
 ## Find ament_cmake macros and libraries
