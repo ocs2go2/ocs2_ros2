@@ -8,7 +8,9 @@
 
 #include <limits>
 #include <algorithm>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "grid_map_sdf/SignedDistanceField.hpp"
@@ -31,6 +33,16 @@ namespace grid_map
 
     SignedDistanceField::~SignedDistanceField()
     {
+    }
+
+    void SignedDistanceField::swap(SignedDistanceField& other) noexcept
+    {
+        std::swap(size_, other.size_);
+        std::swap(position_, other.position_);
+        data_.swap(other.data_);
+        std::swap(maxDistance_, other.maxDistance_);
+        std::swap(zIndexStartHeight_, other.zIndexStartHeight_);
+        std::swap(resolution_, other.resolution_);
     }
 
     void SignedDistanceField::calculateSignedDistanceField(
@@ -106,7 +118,7 @@ namespace grid_map
                       Eigen::Dynamic,
                       Eigen::Dynamic>& data) const
     {
-        image<uchar>* input = new image<uchar>(data.rows(), data.cols(), true);
+        const auto input = std::make_unique<image<uchar>>(data.rows(), data.cols(), true);
 
         for (int y = 0; y < input->height(); y++)
         {
@@ -117,7 +129,7 @@ namespace grid_map
         }
 
         // Compute dt.
-        image<float>* out = dt(input);
+        const std::unique_ptr<image<float>> out(dt(input.get()));
 
         Matrix result(data.rows(), data.cols());
 

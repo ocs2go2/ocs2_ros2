@@ -27,6 +27,8 @@ namespace grid_map
         void calculateSignedDistanceField(
             const GridMap& gridMap, const std::string& layer,
             double heightClearance);
+        // Exchanges the two fields without copying the layers.
+        void swap(SignedDistanceField& other) noexcept;
         double getDistanceAt(const Position3& position) const;
         Vector3 getDistanceGradientAt(const Position3& position) const;
         double getInterpolatedDistanceAt(const Position3& position) const;
